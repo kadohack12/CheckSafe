@@ -354,8 +354,8 @@ Open <http://localhost:3000>.
 | `GROQ_API_KEY` | yes | Groq key, fallback provider |
 | `GEMINI_MODEL` | no | Extra Gemini model tried first. Built-in chain: `gemini-3.8-flash`, `gemini-flash-latest`, `gemini-2.5-flash` |
 | `GROQ_MODEL` | no | Default: `openai/gpt-oss-120b` |
-| `GEMINI_BUDGET_MS` | no | Default: `14000`. Time budget for the Gemini model chain |
-| `GROQ_BUDGET_MS` | no | Default: `25000`. Time budget for the Groq call |
+| `GEMINI_BUDGET_MS` | no | Default: `14000`. Time budget for the Gemini model chain, clamped to `55000` so it always stays under the route's `maxDuration` |
+| `GROQ_BUDGET_MS` | no | Default: `25000`. Time budget for the Groq call, clamped to `55000` |
 | `NEXT_PUBLIC_SITE_URL` | no | Public URL, used in the share message and SEO metadata. Default: `https://check-safe-beryl.vercel.app` |
 | `RATE_LIMIT_ANALYZE_PER_MINUTE` | no | Default: `10`. Requests allowed per client per minute on `/api/analyze` |
 | `RATE_LIMIT_ANALYZE_PER_HOUR` | no | Default: `60`. Requests allowed per client per hour on `/api/analyze` |
@@ -606,12 +606,12 @@ always matches what a visitor can actually read.
 ## Quality
 
 ```bash
-npm test         # unit tests (node:test), 150 checks
+npm test         # unit tests (node:test), 153 checks
 npm run lint     # ESLint (next/core-web-vitals)
 npm run build    # production build
 ```
 
-Verified: 150 unit tests passing, lint clean, production build clean, input
+Verified: 153 unit tests passing, lint clean, production build clean, input
 validation tested (empty body, invalid JSON, over-length message), degraded
 mode tested without API keys, the full fallback chain tested with deliberately
 invalid keys, and server-side redaction confirmed end to end (`masked=2` on a

@@ -220,6 +220,10 @@ text is transmitted (see the section above). What remains is sent to the AI
 provider for analysis and is not persisted. Server logs record the character
 count, the duration, the provider name and how many items were masked — never
 the content, because the content can contain personal and financial details.
+The single exception is deliberate and opt-in: when a user presses **Report
+this scam anonymously**, the already-masked text is stored so new scams can be
+recognised later. Nothing is stored unless that button is pressed, and the
+server masks the text again before storing it.
 
 **We never ask for secrets.** The system prompt forbids requesting a password,
 a verification code or bank details, and the interface states plainly that no
@@ -353,6 +357,11 @@ Open <http://localhost:3000>.
 | `GEMINI_BUDGET_MS` | no | Default: `14000`. Time budget for the Gemini model chain |
 | `GROQ_BUDGET_MS` | no | Default: `25000`. Time budget for the Groq call |
 | `NEXT_PUBLIC_SITE_URL` | no | Public URL, used in the share message and SEO metadata. Default: `https://check-safe-beryl.vercel.app` |
+| `RATE_LIMIT_ANALYZE_PER_MINUTE` | no | Default: `10`. Requests allowed per client per minute on `/api/analyze` |
+| `RATE_LIMIT_ANALYZE_PER_HOUR` | no | Default: `60`. Requests allowed per client per hour on `/api/analyze` |
+| `RATE_LIMIT_REPORT_PER_MINUTE` | no | Default: `3`. Reports allowed per client per minute |
+| `RATE_LIMIT_REPORT_PER_HOUR` | no | Default: `20`. Reports allowed per client per hour |
+| `REPORT_WEBHOOK_URL` | no | If set, each anonymous report is also POSTed there as JSON. Without it, reports go to the structured server log only |
 
 ## API
 
@@ -393,13 +402,125 @@ Response `200`:
     "local_rules": ["payment_with_link", "delivery_with_link", "urgency_brand_pressure"],
     "provider_errors": [],
     "masked": 1,
-    "duration_ms": 2028
+    "duration_ms": 2028,
+    "network_signals": ["lure_words", "brand_in_unrelated_domain"],
+    "network_level": "dangerous",
+    "normalized": false
   }
 }
 ```
 
 Error codes: `400` (empty message or invalid JSON), `405` (wrong method),
 `413` (message over 4000 characters), `500` (unexpected error).
+
+### `POST /api/report`
+
+Anonymous scam report. The client sends the masked text it just analysed; the
+server masks it again before storing anything.
+
+Request:
+
+```json
+{
+  "message": "URGENT: payez [AMOUNT] sur evil[.]top",
+  "risk_level": "Very dangerous",
+  "detected_traps": ["Payment requested through a link"]
+}
+```
+
+Response `202`:
+
+```json
+{ "accepted": true, "duplicate": false, "fingerprint": "1ac15ffd8cb21b9a" }
+```
+
+`duplicate` is `true` when the same masked text was already reported on this
+instance, in which case nothing new is written. Rate limited to 3 reports per
+minute and 20 per hour per client.
+
+## Abuse resistance
+
+The analysis endpoint is public and unauthenticated, which is the point: a scam
+victim should never have to create an account. That also makes it a free
+gateway to two paid AI quotas, so it is protected on three levels.
+
+### 1. Rate limiting per client
+
+`lib/rateLimit.js` counts requests per client in two windows — 10 per minute
+and 60 per hour by default — and answers `429` with `Retry-After` and
+`X-RateLimit-*` headers once either is exceeded. The check runs **before** the
+body is parsed, so a refused request costs neither JSON parsing nor a model
+call.
+
+The client key is never taken from the first `x-forwarded-for` entry, because
+the caller writes it. The order is `x-real-ip` (set by the platform), then
+`x-vercel-forwarded-for`, then the **last** `x-forwarded-for` entry, which is
+the one appended by the closest proxy. A request carrying no address at all
+shares one bucket instead of getting a free pass.
+
+Honest limitation: the counters live in the memory of each serverless instance,
+so the effective ceiling is (instances × limit). It caps damage; it is not an
+exact quota. For a hard global limit, use Vercel's firewall rate limiting or a
+shared Redis counter — the module is small enough to swap without touching the
+route.
+
+Bodies larger than 64 KB are rejected before parsing (`413`), and the message
+itself stays capped at 4,000 characters.
+
+### 2. Unicode normalisation before any matching
+
+`lib/normalize.js` applies NFKC, strips zero-width and bidirectional control
+characters, and turns non-breaking spaces into ordinary ones. It runs before
+`redact.js` and before the rules engine, on both the client and the server, so
+`ＤＨＬ`, `𝕯𝕳𝕷` and `co\u200Bde` are analysed as `DHL` and `code` instead of
+silently matching nothing.
+
+NFKC does not unify homoglyphs across alphabets — a Cyrillic `а` stays
+different from a Latin `a`. Rewriting a whole message with a confusables table
+would corrupt legitimate Cyrillic or Greek text, so that case is handled where
+it actually matters, on domain names, in the next section.
+
+### 3. Passive link inspection
+
+`lib/urlInspect.js` reads the links in a message and never opens one. No DNS
+resolution, no HTTP request: following a scam link from our server would warn
+the attacker, expose the infrastructure's IP and risk SSRF.
+
+From the string alone it detects:
+
+| Signal | Example |
+| --- | --- |
+| Punycode-encoded host | `xn--dhl-9oa.com` |
+| Raw IP address | `http://45.13.220.9/pay` |
+| Site name before the `@` | `https://dhl.com@evil-pay.top` |
+| Typosquatting (edit distance ≤ 2, homoglyph-folded) | `paypa1.com`, `pаypal.com` |
+| Brand as a subdomain of an unknown domain | `dhl.com.evil.top` |
+| Brand embedded in an unofficial domain | `dhl-fee-secure.com` |
+| Lure words in the domain | `mtn-benin-cadeau.com` |
+| High-abuse extension | `.top`, `.xyz`, `.zip` |
+| Excessive subdomain stacking | `a.b.c.example.com` |
+
+The result is a **floor, never a ceiling**: a dangerous signal can raise a
+verdict to `Very dangerous`, a suspicious one to `Suspicious`, and nothing here
+can ever lower what the model or the rules decided. The weakest signal
+(subdomain stacking on its own) is reported in `meta.network_signals` without
+changing the verdict, because plenty of legitimate sites have four labels.
+
+### 4. Anonymous reporting
+
+`POST /api/report` accepts the masked message, the verdict and the detected
+traps. The server masks the text itself — a direct API call cannot smuggle
+personal data in — then:
+
+- computes a 16-character SHA-256 fingerprint of the masked text, used to
+  discard duplicates without ever storing the text as a key;
+- writes one JSON line to the server log (`[CheckSafe][report] {...}`);
+- forwards it to `REPORT_WEBHOOK_URL` if that variable is set, with a 3-second
+  timeout that can never fail the user's request.
+
+That is the first floor of a threat-intelligence base: no database, no account,
+no personal data, and it can be exported from the logs or piped into any
+collector later.
 
 ## Deployment
 
@@ -418,7 +539,8 @@ the analysis route.
 
 ```
 app/
-  api/analyze/route.js   POST /api/analyze — validation, budgets, response
+  api/analyze/route.js   POST /api/analyze — rate limit, validation, budgets
+  api/report/route.js    POST /api/report — anonymous, re-masked scam report
   page.js                main UI (client component)
   layout.js              metadata, Open Graph, structured data (JSON-LD)
   globals.css            Tailwind + global styles
@@ -431,13 +553,17 @@ lib/
   analyze.js             provider race, budgets, normalisation, safety floor
   constants.js           values shared by client and server (incl. SEO + FAQ)
   defang.js              link detection + defanging, so no link stays clickable
-  localRules.js          offline rules engine, bilingual, never returns Low
   highlight.js           turns exact quotes into renderable segments
+  localRules.js          offline rules engine, bilingual, never returns Low
+  normalize.js           NFKC + invisible-character cleanup before any match
   officialSites.js       verified-brand registry; the only source of safe URLs
   prompt.js              system prompt, JSON contract, untrusted-input wrapper
+  rateLimit.js           per-client sliding windows, honest about instances
   redact.js              privacy filter: masks personal data before sending
+  reports.js             anonymous report sink: fingerprint + structured log
   share.js               builds the forward-to-a-relative message
   ui.js                  risk styles and one-tap examples
+  urlInspect.js          passive link inspection; never opens a link
 tests/
   localRules.test.mjs    the four reference cases offline + escalation rules
   highlight.test.mjs     exact-quote matching and paraphrase rejection
@@ -447,6 +573,10 @@ tests/
   officialSites.test.mjs brand recognition and the trusted-URL boundary
   analyze.test.mjs       response contract + model-URL rejection
   contract.test.mjs      public payload only carries the documented fields
+  normalize.test.mjs     NFKC, zero-width characters, evasion cases
+  urlInspect.test.mjs    punycode, typosquatting, disguise by @, lure words
+  rateLimit.test.mjs     sliding windows and non-spoofable client key
+  reports.test.mjs       masked-only storage and duplicate suppression
 docs/
   PITCH_DEVPOST.md       submission copy for Devpost
 ```
@@ -476,12 +606,12 @@ always matches what a visitor can actually read.
 ## Quality
 
 ```bash
-npm test         # unit tests (node:test), 112 checks
+npm test         # unit tests (node:test), 150 checks
 npm run lint     # ESLint (next/core-web-vitals)
 npm run build    # production build
 ```
 
-Verified: 112 unit tests passing, lint clean, production build clean, input
+Verified: 150 unit tests passing, lint clean, production build clean, input
 validation tested (empty body, invalid JSON, over-length message), degraded
 mode tested without API keys, the full fallback chain tested with deliberately
 invalid keys, and server-side redaction confirmed end to end (`masked=2` on a

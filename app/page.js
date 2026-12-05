@@ -26,6 +26,7 @@ import {
 import { FAQ_ITEMS, MAX_MESSAGE_LENGTH } from "@/lib/constants";
 import { defangText } from "@/lib/defang";
 import { buildHighlightSegments } from "@/lib/highlight";
+import { normalizeText } from "@/lib/normalize";
 import { isTrustedOfficialUrl } from "@/lib/officialSites";
 import { redactSensitiveData } from "@/lib/redact";
 import { buildShareText, buildSmsLink, buildWhatsAppLink } from "@/lib/share";
@@ -109,10 +110,17 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [copied, setCopied] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
+  // "idle" | "sending" | "sent" | "error"
+  const [reportState, setReportState] = useState("idle");
 
   // Redaction runs live so the badge can tell the user what is being removed
   // before they press Analyse. Nothing is sent until they do.
-  const redaction = useMemo(() => redactSensitiveData(message), [message]);
+  // NFKC first, exactly like the server: otherwise a "ＤＨＬ" analysed
+  // server-side would no longer match the preview shown here.
+  const redaction = useMemo(
+    () => redactSensitiveData(normalizeText(message)),
+    [message],
+  );
 
   const riskStyle = useMemo(
     () => (result && RISK_STYLES[result.risk_level]) || FALLBACK_RISK_STYLE,
@@ -130,6 +138,7 @@ export default function Home() {
     setError("");
     setResult(null);
     setCopied(false);
+    setReportState("idle");
     setAnalyzedText(redaction.text);
 
     try {
@@ -167,6 +176,7 @@ export default function Home() {
     setError("");
     setAnalyzedText("");
     setShowPreview(false);
+    setReportState("idle");
   }
 
   function handleReset() {
@@ -176,6 +186,7 @@ export default function Home() {
     setAnalyzedText("");
     setCopied(false);
     setShowPreview(false);
+    setReportState("idle");
   }
 
   async function handleCopy() {
@@ -202,6 +213,28 @@ export default function Home() {
       setTimeout(() => setCopied(false), 2500);
     } catch {
       setError("Automatic copy is not available on this device.");
+    }
+  }
+
+  async function handleReport() {
+    if (!result || reportState === "sending" || reportState === "sent") return;
+    setReportState("sending");
+    try {
+      // `analyzedText` is the masked text that was actually analysed. The
+      // server masks it again, so nothing personal can slip through this path
+      // even if the client were tampered with.
+      const response = await fetch("/api/report", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: analyzedText,
+          risk_level: result.risk_level,
+          detected_traps: result.detected_traps,
+        }),
+      });
+      setReportState(response.ok ? "sent" : "error");
+    } catch {
+      setReportState("error");
     }
   }
 
@@ -508,6 +541,42 @@ export default function Home() {
               {/* Safe Link & Verified Portal: a rescue route to the real site,
                   offered only when the brand is in our verified registry. */}
               <VerifiedPortal safeUrl={result.official_safe_url} />
+
+              {/* Anonymous report. The only content that leaves this screen is
+                  the already-masked text, and only when the user asks for it. */}
+              <div className="flex flex-col gap-3 rounded-2xl bg-slate-50 p-4 ring-1 ring-slate-200 sm:flex-row sm:items-center sm:justify-between">
+                <p className="text-xs leading-relaxed text-slate-600">
+                  Help CheckSafe learn new scams. A report sends only the masked
+                  version of this message — never your phone number, your email
+                  or your bank details — and needs no account.
+                </p>
+                <button
+                  type="button"
+                  onClick={handleReport}
+                  disabled={reportState === "sending" || reportState === "sent"}
+                  className="inline-flex shrink-0 items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-100 focus:outline-none focus-visible:ring-4 focus-visible:ring-slate-400/30 disabled:opacity-60"
+                >
+                  {reportState === "sent" ? (
+                    <CheckCircle2
+                      className="h-4 w-4 text-emerald-600"
+                      aria-hidden="true"
+                    />
+                  ) : (
+                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                  )}
+                  {reportState === "sending"
+                    ? "Sending…"
+                    : reportState === "sent"
+                      ? "Thank you, reported"
+                      : "Report this scam anonymously"}
+                </button>
+              </div>
+
+              {reportState === "error" && (
+                <p className="text-xs text-rose-700">
+                  The report could not be sent. Nothing was stored.
+                </p>
+              )}
             </div>
           </div>
 

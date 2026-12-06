@@ -9,7 +9,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { normalizeResult } from "../lib/analyze.js";
+import { budgetFromEnv, normalizeResult } from "../lib/analyze.js";
 
 const base = {
   risk_level: "Very dangerous",
@@ -85,4 +85,23 @@ test("rejects a reply with no usable action", () => {
     normalizeResult({ ...base, recommended_actions: [] }, MESSAGE),
     null,
   );
+});
+
+test("reads a provider budget from the environment", () => {
+  assert.equal(budgetFromEnv("9000", 14_000), 9000);
+  assert.equal(budgetFromEnv("25000", 14_000), 25_000);
+});
+
+test("falls back to the default when the value is unusable", () => {
+  assert.equal(budgetFromEnv(undefined, 14_000), 14_000);
+  assert.equal(budgetFromEnv("", 25_000), 25_000);
+  assert.equal(budgetFromEnv("abc", 25_000), 25_000);
+  assert.equal(budgetFromEnv("-5", 25_000), 25_000);
+  assert.equal(budgetFromEnv("0", 25_000), 25_000);
+});
+
+test("clamps a budget that would outlive the route's maxDuration", () => {
+  // 60 s is the platform limit: a budget at or above it must never be honoured.
+  assert.equal(budgetFromEnv("60000", 14_000), 55_000);
+  assert.equal(budgetFromEnv("999999", 14_000), 55_000);
 });
